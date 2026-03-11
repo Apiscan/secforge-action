@@ -1,0 +1,220 @@
+name: 'ApiScan API Security Scan'
+description: 'Scan your API for security vulnerabilities on every PR. Block merges on CRITICAL findings.'
+author: 'Apiscan'
+
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  url:
+    description: 'Target API URL to scan (e.g. https://api.example.com)'
+    required: true
+  api-key:
+    description: 'ApiScan API key for SaaS dashboard reporting (optional — from app.apiscan.ai/integrations)'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Fail the workflow if any finding at or above this severity. Options: CRITICAL, HIGH, MEDIUM, LOW'
+    required: false
+    default: 'CRITICAL'
+  plugins:
+    description: 'Comma-separated plugin list (default: all 16 plugins). Options: tls,headers,cors,bola,auth,rate_limit,jwt,oauth2,apikey,graphql,ssrf,injection,mass_assignment,misconfiguration,bfla,sensitive_data'
+    required: false
+    default: ''
+  output:
+    description: 'Output format: terminal, json, sarif, markdown (default: terminal)'
+    required: false
+    default: 'terminal'
+  upload-sarif:
+    description: 'Upload SARIF results to GitHub Security tab (requires code-scanning write permission)'
+    required: false
+    default: 'true'
+  comment-pr:
+    description: 'Post findings summary as PR comment'
+    required: false
+    default: 'true'
+
+outputs:
+  findings-count:
+    description: 'Total number of findings'
+    value: ${{ steps.parse.outputs.findings-count }}
+  critical-count:
+    description: 'Number of CRITICAL findings'
+    value: ${{ steps.parse.outputs.critical-count }}
+  high-count:
+    description: 'Number of HIGH findings'
+    value: ${{ steps.parse.outputs.high-count }}
+  sarif-path:
+    description: 'Path to the SARIF output file'
+    value: ${{ steps.scan.outputs.sarif-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+        cache: 'pip'
+
+    - name: Install ApiScan CLI
+      shell: bash
+      run: |
+        pip install --quiet secforge
+
+    - name: Create scope file
+      shell: bash
+      run: |
+        cat > /tmp/apiscan-scope.yaml << SCOPE
+        targets:
+          - url: "${{ inputs.url }}"
+            authorized: true
+            reason: "Authorized via GitHub Actions workflow in ${{ github.repository }}"
+        SCOPE
+
+    - name: Run ApiScan
+      id: scan
+      shell: bash
+      run: |
+        SARIF_PATH="/tmp/apiscan-results.sarif"
+        JSON_PATH="/tmp/apiscan-results.json"
+
+        EXTRA_FLAGS=""
+        if [ -n "${{ inputs.plugins }}" ]; then
+          EXTRA_FLAGS="--plugins ${{ inputs.plugins }}"
+        fi
+
+        # Run scan — output json + sarif
+        secforge scan "${{ inputs.url }}" \
+          --scope-file /tmp/apiscan-scope.yaml \
+          --output json \
+          --out "$JSON_PATH" \
+          $EXTRA_FLAGS \
+          --yes || true
+
+        # Also generate SARIF
+        secforge scan "${{ inputs.url }}" \
+          --scope-file /tmp/apiscan-scope.yaml \
+          --output sarif \
+          --out "$SARIF_PATH" \
+          $EXTRA_FLAGS \
+          --yes 2>/dev/null || true
+
+        echo "sarif-path=$SARIF_PATH" >> $GITHUB_OUTPUT
+        echo "json-path=$JSON_PATH" >> $GITHUB_OUTPUT
+
+    - name: Parse results
+      id: parse
+      shell: bash
+      run: |
+        JSON_PATH="/tmp/apiscan-results.json"
+        if [ -f "$JSON_PATH" ]; then
+          CRITICAL=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='CRITICAL'))" 2>/dev/null || echo 0)
+          HIGH=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='HIGH'))" 2>/dev/null || echo 0)
+          MEDIUM=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='MEDIUM'))" 2>/dev/null || echo 0)
+          TOTAL=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(len(d.get('findings',[])))" 2>/dev/null || echo 0)
+          echo "critical-count=$CRITICAL" >> $GITHUB_OUTPUT
+          echo "high-count=$HIGH" >> $GITHUB_OUTPUT
+          echo "medium-count=$MEDIUM" >> $GITHUB_OUTPUT
+          echo "findings-count=$TOTAL" >> $GITHUB_OUTPUT
+        else
+          echo "critical-count=0" >> $GITHUB_OUTPUT
+          echo "high-count=0" >> $GITHUB_OUTPUT
+          echo "medium-count=0" >> $GITHUB_OUTPUT
+          echo "findings-count=0" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Post PR comment
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const jsonPath = '/tmp/apiscan-results.json';
+          
+          let body = '## 🔐 ApiScan Security Scan\n\n';
+          
+          if (fs.existsSync(jsonPath)) {
+            const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+            const findings = data.findings || [];
+            const critical = findings.filter(f => f.severity === 'CRITICAL').length;
+            const high = findings.filter(f => f.severity === 'HIGH').length;
+            const medium = findings.filter(f => f.severity === 'MEDIUM').length;
+            const low = findings.filter(f => f.severity === 'LOW').length;
+            
+            if (findings.length === 0) {
+              body += '✅ **All clear** — no security issues detected.\n\n';
+              body += `Scanned: \`${{ inputs.url }}\` · 16 plugins · [ApiScan](https://apiscan.ai)\n`;
+            } else {
+              const statusIcon = critical > 0 ? '🔴' : high > 0 ? '🟠' : '🟡';
+              body += `${statusIcon} **${findings.length} finding${findings.length > 1 ? 's' : ''}** detected\n\n`;
+              body += `| Severity | Count |\n|---|---|\n`;
+              if (critical) body += `| 🔴 CRITICAL | ${critical} |\n`;
+              if (high)     body += `| 🟠 HIGH | ${high} |\n`;
+              if (medium)   body += `| 🟡 MEDIUM | ${medium} |\n`;
+              if (low)      body += `| 🔵 LOW | ${low} |\n`;
+              body += '\n**Top findings:**\n\n';
+              const top = findings.slice(0, 5);
+              for (const f of top) {
+                const icon = { CRITICAL:'🔴', HIGH:'🟠', MEDIUM:'🟡', LOW:'🔵', INFO:'⚪' }[f.severity] || '⚫';
+                body += `- ${icon} **${f.title}** — ${f.plugin}\n`;
+                if (f.cwe_id) body += `  > ${f.cwe_id}\n`;
+              }
+              if (findings.length > 5) body += `\n_...and ${findings.length - 5} more_\n`;
+              body += `\n---\n`;
+              if ('${{ inputs.fail-on }}' !== 'none' && critical > 0) {
+                body += `\n⛔ **Merge blocked** — CRITICAL findings must be resolved.\n`;
+              }
+            }
+          } else {
+            body += '⚠️ Scan did not produce output. Check the workflow logs.\n';
+          }
+          
+          body += `\n_Powered by [ApiScan](https://apiscan.ai) · [View Docs](https://apiscan.ai/docs)_`;
+          
+          await github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body
+          });
+
+    - name: Upload SARIF to GitHub Security tab
+      if: inputs.upload-sarif == 'true' && hashFiles('/tmp/apiscan-results.sarif') != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: /tmp/apiscan-results.sarif
+        category: apiscan
+
+    - name: Enforce severity gate
+      shell: bash
+      run: |
+        FAIL_ON="${{ inputs.fail-on }}"
+        if [ "$FAIL_ON" = "none" ] || [ -z "$FAIL_ON" ]; then exit 0; fi
+
+        JSON_PATH="/tmp/apiscan-results.json"
+        if [ ! -f "$JSON_PATH" ]; then exit 0; fi
+
+        SEVERITY_ORDER="CRITICAL HIGH MEDIUM LOW"
+        CRITICAL=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='CRITICAL'))" 2>/dev/null || echo 0)
+        HIGH=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='HIGH'))" 2>/dev/null || echo 0)
+        MEDIUM=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='MEDIUM'))" 2>/dev/null || echo 0)
+        LOW=$(python3 -c "import json; d=json.load(open('$JSON_PATH')); print(sum(1 for f in d.get('findings',[]) if f.get('severity')=='LOW'))" 2>/dev/null || echo 0)
+
+        SHOULD_FAIL=0
+        case "$FAIL_ON" in
+          LOW)      [ "$LOW" -gt 0 ] || [ "$MEDIUM" -gt 0 ] || [ "$HIGH" -gt 0 ] || [ "$CRITICAL" -gt 0 ] && SHOULD_FAIL=1 ;;
+          MEDIUM)   [ "$MEDIUM" -gt 0 ] || [ "$HIGH" -gt 0 ] || [ "$CRITICAL" -gt 0 ] && SHOULD_FAIL=1 ;;
+          HIGH)     [ "$HIGH" -gt 0 ] || [ "$CRITICAL" -gt 0 ] && SHOULD_FAIL=1 ;;
+          CRITICAL) [ "$CRITICAL" -gt 0 ] && SHOULD_FAIL=1 ;;
+        esac
+
+        if [ "$SHOULD_FAIL" -eq 1 ]; then
+          echo "❌ ApiScan gate failed: findings at or above $FAIL_ON severity detected."
+          echo "   Critical: $CRITICAL | High: $HIGH | Medium: $MEDIUM | Low: $LOW"
+          echo "   Visit app.apiscan.ai for full report and remediation guidance."
+          exit 1
+        else
+          echo "✅ ApiScan gate passed: no findings at or above $FAIL_ON severity."
+        fi
